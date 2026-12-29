@@ -1,0 +1,26 @@
+name: Build macOS plugin
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release -j 3
+      - name: Package installer
+        run: |
+          mkdir -p pkgroot/Library/Audio/Plug-Ins/VST3 pkgroot/Library/Audio/Plug-Ins/Components
+          cp -R "build/EitiFormant_artefacts/Release/VST3/EITI Formant.vst3" pkgroot/Library/Audio/Plug-Ins/VST3/
+          cp -R "build/EitiFormant_artefacts/Release/AU/EITI Formant.component" pkgroot/Library/Audio/Plug-Ins/Components/ || true
+          codesign --force --deep --sign - pkgroot/Library/Audio/Plug-Ins/VST3/"EITI Formant.vst3" || true
+          codesign --force --deep --sign - pkgroot/Library/Audio/Plug-Ins/Components/"EITI Formant.component" || true
+          pkgbuild --root pkgroot --identifier com.eiti.formant --version 1.0.0 --install-location / "EITI-Formant-Installer.pkg"
+          ls -lh "EITI-Formant-Installer.pkg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EITI-Formant-Installer
+          path: EITI-Formant-Installer.pkg
