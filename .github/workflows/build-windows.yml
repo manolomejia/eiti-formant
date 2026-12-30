@@ -1,0 +1,61 @@
+name: Build Windows plugin
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "Source/**"
+      - "Assets/**"
+      - "CMakeLists.txt"
+      - "packaging/**"
+      - ".github/workflows/build-windows.yml"
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build VST3 (MSVC x64)
+        shell: pwsh
+        run: |
+          cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release --parallel
+          $vst3 = "build/EitiFormant_artefacts/Release/VST3/EITI Formant.vst3"
+          if (-not (Test-Path $vst3)) { throw "VST3 bundle not found: $vst3" }
+          Get-ChildItem -Recurse $vst3 | Select-Object FullName, Length
+      - name: Package zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path "build/EitiFormant_artefacts/Release/VST3/EITI Formant.vst3" -DestinationPath "dist/EITI-Formant-Windows.zip" -Force
+          Get-Item dist/EITI-Formant-Windows.zip | Select-Object Name, Length
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "packaging\installer-windows.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+          Get-Item dist/EITI-Formant-Windows-Installer.exe | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EITI-Formant-Windows
+          path: |
+            dist/EITI-Formant-Windows-Installer.exe
+            dist/EITI-Formant-Windows.zip
+      - name: Publish to GitHub Release v1.0.0
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view v1.0.0 *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create v1.0.0 --title "EITI Formant 1.0.0" --notes "EITI Formant installer"
+          }
+          gh release upload v1.0.0 dist/EITI-Formant-Windows-Installer.exe dist/EITI-Formant-Windows.zip --clobber
