@@ -37,7 +37,7 @@ public:
         // Cepstral lifter cutoff: ~2.8 ms of quefrency. Long enough to follow
         // formant peaks, short enough to stay below the pitch period of most
         // voices so harmonics stay in the fine structure.
-        lifterCutoff = std::clamp (static_cast<int> (std::round (sr * 0.0028)), 48, 160);
+        lifterCutoff = std::clamp (static_cast<int> (std::round (sr * 0.0019)), 36, 120);
 
         window.resize (fftSize);
         for (int n = 0; n < fftSize; ++n)
@@ -119,7 +119,7 @@ private:
         fft (fftBuffer, true);
 
         // Match the frame energy to the input so big shifts don't jump in
-        // loudness (gain limited to +-6 dB, smoothed by the overlap-add).
+        // loudness (wide range: the extreme shift needs up to ~-22 dB of makeup).
         float frameGain = 1.0f;
         if (std::abs (smoothedSemitones) > 0.01f)
         {
@@ -134,7 +134,7 @@ private:
             }
             if (outEnergy > 1.0e-12 && inEnergy > 1.0e-12)
                 frameGain = std::clamp (static_cast<float> (std::sqrt (inEnergy / outEnergy)),
-                                        0.5f, 1.25f);
+                                        0.08f, 1.25f);
         }
 
         // Synthesis window + overlap-add. Hann analysis/synthesis with
@@ -190,10 +190,13 @@ private:
 
         const float ratio = std::pow (2.0f, smoothedSemitones / 12.0f);
 
-        // Exaggerate the envelope contrast a little at big shifts so the
-        // original formants are fully replaced, not just nudged: the output
-        // is 100% wet, with no trace of the dry voice on top.
-        const float contrast = 1.0f + 0.6f * std::abs (smoothedSemitones) / 12.0f;
+        // Exaggerate the envelope contrast hard at big shifts (AlterBoy
+        // territory): at +-12 the shifted envelope is applied with a
+        // 2.9 exponent so the original formants are crushed out and the
+        // voice reads as a completely different (huge / tiny) vocal tract,
+        // 100% wet with no trace of the dry voice on top.
+        const float depth = std::abs (smoothedSemitones) / 12.0f;
+        const float contrast = 1.0f + 1.9f * depth * depth;
 
         for (int k = 0; k < numBins; ++k)
         {
@@ -211,9 +214,18 @@ private:
             float gain = std::exp (contrast
                                    * (shiftedLogEnv - logEnvelope[static_cast<size_t> (k)]));
 
-            // Safety clamp: never boost/cut a bin by more than ~30 dB, which
-            // keeps breath/noise between harmonics from exploding.
-            gain = std::clamp (gain, 0.03f, 32.0f);
+            // Vocal-tract tilt: a bigger tract (-12) is also much darker,
+            // a smaller one (+12) much brighter. Tilting +-5 dB/octave
+            // around 900 Hz at the extremes sells the transformation and
+            // buries the original timbre.
+            const float freq = static_cast<float> (k) * static_cast<float> (sr)
+                               / static_cast<float> (fftSize);
+            if (freq > 40.0f)
+                gain *= std::pow (freq / 900.0f, 0.85f * smoothedSemitones / 12.0f);
+
+            // Safety clamp ~46 dB: wide enough for the extreme shift,
+            // still keeps breath/noise between harmonics from exploding.
+            gain = std::clamp (gain, 0.005f, 200.0f);
 
             bin *= gain; // scale magnitude, keep original phase
 

@@ -142,21 +142,23 @@ void EitiFormantEditor::paint (juce::Graphics& g)
         }
     }
 
-    // Display: repaint the inside of the artwork's display (exactly
-    // within its green border) so the live value sits cleanly in it,
-    // with no black box or baked "+0" showing behind.
+    // Display: the artwork's baked "+0 / SEMITONES" was erased from the
+    // background asset; this paints ONE clean display inside the frame
+    // and the live value label sits on top. No photo text behind.
     {
-        const juce::Rectangle<float> display (324.0f, 399.0f, 204.0f, 60.0f);
+        const juce::Rectangle<float> display (324.0f, 401.0f, 204.0f, 68.0f);
         juce::ColourGradient gradient (juce::Colour (0xff0a1440), display.getTopLeft(),
                                        juce::Colour (0xff04081f), display.getBottomLeft(),
                                        false);
         g.setGradientFill (gradient);
         g.fillRoundedRectangle (display, 9.0f);
+        g.setColour (lime.withAlpha (t < 0.0f ? 0.55f : 0.95f));
+        g.drawRoundedRectangle (display.reduced (1.0f), 9.0f, 2.0f);
 
         g.setColour (juce::Colours::white.withAlpha (t < 0.0f ? 0.65f : 0.92f));
         g.setFont (juce::FontOptions (11.0f));
         g.drawText ("S E M I T O N E S",
-                    juce::Rectangle<float> (display.getX(), 438.0f, display.getWidth(), 16.0f),
+                    juce::Rectangle<float> (display.getX(), 446.0f, display.getWidth(), 16.0f),
                     juce::Justification::centred);
     }
 }
@@ -209,7 +211,7 @@ void EitiFormantEditor::resized()
     // than the knob so the value arc fits around the tick marks.
     knob.setBounds (246, 78, 360, 360);
     // Centred in the artwork display, above the SEMITONES caption.
-    valueLabel.setBounds (324, 402, 204, 34);
+    valueLabel.setBounds (324, 406, 204, 38);
 }
 
 void EitiFormantEditor::KnobLookAndFeel::drawRotarySlider (
