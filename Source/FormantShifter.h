@@ -57,6 +57,8 @@ public:
         outQueue.clear();
         outReadPos = 0;
         smoothedSemitones = 0.0f;
+        gainInitialised = false;
+        smoothedFrameGain = 1.0f;
     }
 
     void setTargetSemitones (float semitones)
@@ -78,7 +80,17 @@ public:
             }
 
             if (outReadPos < static_cast<int> (outQueue.size()))
-                samples[i] = outQueue[static_cast<size_t> (outReadPos++)];
+            {
+                float s = outQueue[static_cast<size_t> (outReadPos++)];
+                // Gentle soft-clip above 0.75: at +12 the shifted
+                // envelope creates spiky peaks (crest factor way above
+                // the dry) that read as harshness/static even at equal
+                // RMS. This tames only the spikes, not the level.
+                const float a = std::abs (s);
+                if (a > 0.75f)
+                    s = std::copysign (0.75f + 0.25f * std::tanh ((a - 0.75f) / 0.25f), s);
+                samples[i] = s;
+            }
             else
                 samples[i] = 0.0f;
 
@@ -133,8 +145,14 @@ private:
                 outEnergy += out * out;
             }
             if (outEnergy > 1.0e-12 && inEnergy > 1.0e-12)
-                frameGain = std::clamp (static_cast<float> (std::sqrt (inEnergy / outEnergy)),
-                                        0.08f, 1.25f);
+            {
+                // Smooth the makeup gain over time: per-frame jumps pump
+                // and read as static/crackle on sustained vowels.
+                const float target = std::clamp (
+                    static_cast<float> (std::sqrt (inEnergy / outEnergy)), 0.1f, 2.2f);
+                smoothedFrameGain += 0.2f * (target - smoothedFrameGain);
+                frameGain = smoothedFrameGain;
+            }
         }
 
         // Synthesis window + overlap-add. Hann analysis/synthesis with
@@ -152,10 +170,16 @@ private:
     void shiftEnvelope()
     {
         // Log-magnitude spectrum, mirrored so the cepstrum is real.
+        float peakMag = 1.0e-7f;
+        for (int k = 0; k < numBins; ++k)
+            peakMag = std::max (peakMag, std::abs (fftBuffer[static_cast<size_t> (k)]));
+        // Relative floor (-80 dB under the frame peak): bins with no real
+        // energy must not steer the envelope estimate frame to frame.
+        const float magFloor = peakMag * 1.0e-4f;
         for (int k = 0; k < numBins; ++k)
         {
             const float mag = std::abs (fftBuffer[static_cast<size_t> (k)]);
-            logMag[static_cast<size_t> (k)] = std::log (std::max (mag, 1.0e-7f));
+            logMag[static_cast<size_t> (k)] = std::log (std::max (mag, magFloor));
         }
         for (int k = 0; k < fftSize; ++k)
         {
@@ -192,50 +216,117 @@ private:
 
         // Exaggerate the envelope contrast hard at big shifts (AlterBoy
         // territory): at +-12 the shifted envelope is applied with a
-        // 2.9 exponent so the original formants are crushed out and the
+        // 2.5 exponent so the original formants are crushed out and the
         // voice reads as a completely different (huge / tiny) vocal tract,
-        // 100% wet with no trace of the dry voice on top.
+        // 100% wet with no trace of the dry voice on top. The contrast
+        // curve is asymmetric (gentler exponent downwards) and the tilt
+        // below uses depth^0.7, so the character change is already clear
+        // at +-3/+6 and progresses evenly instead of only kicking in at
+        // the extremes (verified in tests/ at -12/-6/-3/0/+3/+6/+12).
         const float depth = std::abs (smoothedSemitones) / 12.0f;
-        const float contrast = 1.0f + 1.9f * depth * depth;
+        const float contrast = 1.0f + 1.5f * (smoothedSemitones < 0.0f
+                                                   ? std::pow (depth, 1.25f)
+                                                   : depth * depth);
 
+        // Build the log-gain curve first, then clean it before applying:
+        // raw per-bin gains amplify breath/static between harmonics and
+        // jitter frame to frame, which is exactly the hiss heard at the
+        // extremes. Cleaning = boost cap + broad frequency smoothing +
+        // temporal smoothing + a sane clamp.
         for (int k = 0; k < numBins; ++k)
         {
-            auto& bin = fftBuffer[static_cast<size_t> (k)];
-            const float mag = std::abs (bin);
-            if (mag < 1.0e-7f)
-                continue;
-
-            // Envelope value that lands on this bin after shifting:
-            // envShifted(f) = env(f / ratio), interpolated in the log domain.
-            const float srcBin = static_cast<float> (k) / ratio;
-            const float shiftedLogEnv = interpolateLogEnvelope (srcBin);
-
-            // Fine structure (harmonics/pitch) stays; envelope moves.
-            float gain = std::exp (contrast
-                                   * (shiftedLogEnv - logEnvelope[static_cast<size_t> (k)]));
-
-            // Vocal-tract tilt: a bigger tract (-12) is also much darker,
-            // a smaller one (+12) much brighter. Tilting +-5 dB/octave
-            // around 900 Hz at the extremes sells the transformation and
-            // buries the original timbre.
             const float freq = static_cast<float> (k) * static_cast<float> (sr)
                                / static_cast<float> (fftSize);
+            const float srcBin = static_cast<float> (k) / ratio;
+            const float shiftedLogEnv = interpolateLogEnvelope (srcBin);
+            // Contrast tapers back to 1 above ~2.5 kHz: the chipmunk /
+            // monster character lives in the formant region, while
+            // extreme contrast in the top end only amplifies the
+            // valleys between harmonics into audible static.
+            const float hfTaper = freq <= 2500.0f
+                                      ? 1.0f
+                                      : std::max (0.0f, 1.0f - std::log2 (freq / 2500.0f));
+            const float effContrast = 1.0f + (contrast - 1.0f) * hfTaper;
+            float logGain = effContrast
+                            * (shiftedLogEnv - logEnvelope[static_cast<size_t> (k)]);
             if (freq > 40.0f)
-                gain *= std::pow (freq / 900.0f, 0.85f * smoothedSemitones / 12.0f);
+            {
+                // Asymmetric tilt: going down keeps the dark tilt, going
+                // up uses less than half — a strong upward tilt lifts
+                // breath/static into a harsh hiss at +6/+12 without
+                // adding chipmunk character (that comes from the shifted
+                // envelope itself). Volume is untouched.
+                const float tiltAmount = smoothedSemitones > 0.0f ? 0.28f : 0.65f;
+                logGain += tiltAmount * std::copysign (std::pow (depth, 0.7f), smoothedSemitones)
+                           * std::log (freq / 900.0f);
+            }
 
-            // Safety clamp ~46 dB: wide enough for the extreme shift,
-            // still keeps breath/noise between harmonics from exploding.
-            gain = std::clamp (gain, 0.005f, 200.0f);
+            // NOTE: no per-bin presence gate. Gating boost by how far
+            // each bin sits below the envelope turns the gain curve
+            // into a comb that re-draws itself every frame as the
+            // voice moves — that time-varying comb IS the static
+            // heard at +6/+12 (steady vowel measured clean, moving
+            // phrase rough). The gain curve must stay a smooth EQ:
+            // broad frequency smoothing + slow temporal smoothing
+            // below, plus the HF contrast taper above.
 
-            bin *= gain; // scale magnitude, keep original phase
+            // Tame the very top (hiss region) and subsonic rumble at
+            // big shifts instead of tilting them up/down without limit.
+            if (freq > 7000.0f)
+                logGain -= depth * 1.6f * std::min (1.0f, (freq - 7000.0f) / 6000.0f);
+            // Dynamic lowpass on positive shifts: chipmunk formants
+            // live under ~3 kHz; harmonic buzz above that reads as
+            // static, so roll it off progressively (level in the
+            // formant region is untouched).
+            if (smoothedSemitones > 0.0f && freq > 3500.0f)
+                logGain -= depth * 1.5f * std::log2 (freq / 3500.0f);
+            if (freq < 70.0f)
+                logGain -= depth * 0.8f;
 
-            // CRITICAL: apply the same gain to the mirrored bin in the upper
-            // half of the spectrum. Leaving it untouched makes the IFFT
-            // average the shifted signal with the dry one (50% dry leak —
-            // the original voice audible on top of the effect).
+            // Sane clamp: +-30 dB is plenty for the extreme shift.
+            // Cap boost (cuts stay deep): huge positive gains on
+            // near-empty bins are what turn into static; the
+            // character comes mostly from crushing the original
+            // formants and moderately lifting the shifted ones.
+            const float boostCap = freq > 3000.0f ? 1.0f : (smoothedSemitones > 0.0f ? 1.9f : 2.7f);
+            logGainCurve[static_cast<size_t> (k)] = std::clamp (logGain, -3.45f, boostCap);
+        }
+
+        // Broad frequency smoothing: triangular kernel ~+-1/4 octave
+        // (min +-4 bins). The applied curve is a smooth EQ with no
+        // harmonic-scale teeth, so overlap-add stays consistent and
+        // no inter-harmonic static is generated.
+        for (int k = 0; k < numBins; ++k)
+        {
+            const int halfWidth = std::max (4, static_cast<int> (k * 0.19f));
+            float sum = 0.0f, wsum = 0.0f;
+            for (int d = -halfWidth; d <= halfWidth; ++d)
+            {
+                const int j = std::clamp (k + d, 0, numBins - 1);
+                const float w = 1.0f - std::abs (static_cast<float> (d))
+                                           / static_cast<float> (halfWidth + 1);
+                sum += w * logGainCurve[static_cast<size_t> (j)];
+                wsum += w;
+            }
+            smoothedGainCurve[static_cast<size_t> (k)] = sum / wsum;
+        }
+
+        // Temporal smoothing per bin + apply (mirrored bin included —
+        // leaving it untouched leaks 50% dry, see git history).
+        for (int k = 0; k < numBins; ++k)
+        {
+            float& prev = prevLogGain[static_cast<size_t> (k)];
+            const float target = smoothedGainCurve[static_cast<size_t> (k)];
+            // Slow temporal smoothing (~30 ms): the curve must not
+            // chase every frame of a moving voice — that jitter is
+            // heard as static/roughness at big positive shifts.
+            prev = gainInitialised ? prev + 0.18f * (target - prev) : target;
+            const float gain = std::exp (prev);
+            fftBuffer[static_cast<size_t> (k)] *= gain;
             if (k > 0 && k < fftSize / 2)
                 fftBuffer[static_cast<size_t> (fftSize - k)] *= gain;
         }
+        gainInitialised = true;
     }
 
     float interpolateLogEnvelope (float bin) const
@@ -303,6 +394,11 @@ private:
     std::vector<float> outQueue;
     std::vector<float> logMag = std::vector<float> (numBins, 0.0f);
     std::vector<float> logEnvelope = std::vector<float> (numBins, 0.0f);
+    std::vector<float> logGainCurve = std::vector<float> (numBins, 0.0f);
+    std::vector<float> smoothedGainCurve = std::vector<float> (numBins, 0.0f);
+    std::vector<float> prevLogGain = std::vector<float> (numBins, 0.0f);
+    bool gainInitialised = false;
+    float smoothedFrameGain = 1.0f;
     std::vector<std::complex<float>> fftBuffer = std::vector<std::complex<float>> (fftSize);
     std::vector<std::complex<float>> cepBuffer = std::vector<std::complex<float>> (fftSize);
 };
