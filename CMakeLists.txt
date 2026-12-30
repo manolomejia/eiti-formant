@@ -14,6 +14,18 @@ project(EitiFormant VERSION 1.0.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Static MSVC runtime on Windows so the .vst3 needs no VC++ redistributable:
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+# AU is macOS-only; Windows (and Linux) build VST3 only:
+if(APPLE)
+    set(EITI_PLUGIN_FORMATS VST3 AU)
+else()
+    set(EITI_PLUGIN_FORMATS VST3)
+endif()
+
 include(FetchContent)
 FetchContent_Declare(JUCE
     GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
@@ -26,7 +38,7 @@ juce_add_plugin(EitiFormant
     COMPANY_WEBSITE "https://eitibeats.netlify.app"
     PLUGIN_MANUFACTURER_CODE Eiti
     PLUGIN_CODE Efm1
-    FORMATS VST3 AU
+    FORMATS ${EITI_PLUGIN_FORMATS}
     PRODUCT_NAME "EITI Formant"
     BUNDLE_ID com.eiti.formant
     IS_SYNTH FALSE
