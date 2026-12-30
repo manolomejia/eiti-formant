@@ -55,7 +55,7 @@ EitiFormantEditor::EitiFormantEditor (EitiFormantProcessor& p)
     addAndMakeVisible (knob);
 
     valueLabel.setJustificationType (juce::Justification::centred);
-    valueLabel.setFont (juce::FontOptions (36.0f, juce::Font::bold));
+    valueLabel.setFont (juce::FontOptions (32.0f, juce::Font::bold));
     valueLabel.setColour (juce::Label::textColourId, lime);
     addAndMakeVisible (valueLabel);
 
@@ -99,9 +99,66 @@ void EitiFormantEditor::paint (juce::Graphics& g)
         g.setOpacity (1.0f);
     }
 
-    // Cover the "+0" baked into the artwork; the live label sits on top.
-    g.setColour (juce::Colour (0xff050d2b));
-    g.fillRoundedRectangle (350.0f, 380.0f, 152.0f, 42.0f, 8.0f);
+    // Tick ring around the knob: covers the arc baked into the artwork
+    // (which stops at the sides) and runs the full -12..+12 sweep, down
+    // to where the knob pointer reaches at both ends. No moving arc:
+    // the ring and ticks are fixed, only the pink knob rotates.
+    {
+        const juce::Point<float> centre (426.0f, 258.4f);
+        const float radius = 168.0f;
+        const float startAngle = juce::MathConstants<float>::pi * 1.25f;
+        const float endAngle = juce::MathConstants<float>::pi * 2.75f;
+        const auto ringColour = t < 0.0f
+                                    ? juce::Colours::white.interpolatedWith (
+                                          juce::Colour (0xff9a9a9a), -t)
+                                    : juce::Colours::white;
+
+        juce::Path ring;
+        ring.addCentredArc (centre.x, centre.y, radius, radius, 0.0f,
+                            startAngle, endAngle, true);
+        g.setColour (ink.withAlpha (0.9f));
+        g.strokePath (ring, juce::PathStrokeType (13.0f, juce::PathStrokeType::curved,
+                                                  juce::PathStrokeType::rounded));
+        g.setColour (ringColour);
+        g.strokePath (ring, juce::PathStrokeType (6.0f, juce::PathStrokeType::curved,
+                                                  juce::PathStrokeType::rounded));
+
+        // One tick per semitone, longer every 6.
+        for (int semis = -12; semis <= 12; ++semis)
+        {
+            const float angle = startAngle
+                                + static_cast<float> (semis + 12) / 24.0f
+                                      * (endAngle - startAngle);
+            const bool major = (semis % 6 == 0);
+            const float r1 = radius - (major ? 17.0f : 10.0f);
+            const float r2 = radius + (major ? 11.0f : 7.0f);
+            const juce::Point<float> dir (std::sin (angle), -std::cos (angle));
+            const auto p1 = centre + dir * r1;
+            const auto p2 = centre + dir * r2;
+            g.setColour (ink.withAlpha (0.9f));
+            g.drawLine ({ p1, p2 }, major ? 7.0f : 5.0f);
+            g.setColour (ringColour);
+            g.drawLine ({ p1, p2 }, major ? 3.5f : 2.5f);
+        }
+    }
+
+    // Display: repaint the inside of the artwork's display (exactly
+    // within its green border) so the live value sits cleanly in it,
+    // with no black box or baked "+0" showing behind.
+    {
+        const juce::Rectangle<float> display (324.0f, 399.0f, 204.0f, 60.0f);
+        juce::ColourGradient gradient (juce::Colour (0xff0a1440), display.getTopLeft(),
+                                       juce::Colour (0xff04081f), display.getBottomLeft(),
+                                       false);
+        g.setGradientFill (gradient);
+        g.fillRoundedRectangle (display, 9.0f);
+
+        g.setColour (juce::Colours::white.withAlpha (t < 0.0f ? 0.65f : 0.92f));
+        g.setFont (juce::FontOptions (11.0f));
+        g.drawText ("S E M I T O N E S",
+                    juce::Rectangle<float> (display.getX(), 438.0f, display.getWidth(), 16.0f),
+                    juce::Justification::centred);
+    }
 }
 
 void EitiFormantEditor::paintOverChildren (juce::Graphics& g)
@@ -151,36 +208,16 @@ void EitiFormantEditor::resized()
     // Centred on the knob in the artwork (426, 258); bounds are wider
     // than the knob so the value arc fits around the tick marks.
     knob.setBounds (246, 78, 360, 360);
-    valueLabel.setBounds (331, 409, 190, 44);
+    // Centred in the artwork display, above the SEMITONES caption.
+    valueLabel.setBounds (324, 402, 204, 34);
 }
 
 void EitiFormantEditor::KnobLookAndFeel::drawRotarySlider (
-    juce::Graphics& g, int x, int y, int width, int height,
-    float sliderPosProportional, float rotaryStartAngle, float rotaryEndAngle,
-    juce::Slider& slider)
+    juce::Graphics&, int, int, int, int,
+    float, float, float,
+    juce::Slider&)
 {
-    const auto bounds = juce::Rectangle<float> (static_cast<float> (x), static_cast<float> (y),
-                                                static_cast<float> (width),
-                                                static_cast<float> (height));
-    const auto centre = bounds.getCentre();
-    const float angle = rotaryStartAngle
-                        + sliderPosProportional * (rotaryEndAngle - rotaryStartAngle);
-    const float zeroAngle = rotaryStartAngle
-                            + 0.5f * (rotaryEndAngle - rotaryStartAngle);
-    const float value = static_cast<float> (slider.getValue());
-    const float t = juce::jlimit (-1.0f, 1.0f, value / 12.0f);
-    const auto pointerColour = lime.withSaturation (
-        t < 0.0f ? lime.getSaturation() * (1.0f + t * 0.85f) : 1.0f);
-
-    // Lime value arc over the tick arc painted in the artwork.
-    juce::Path arc;
-    arc.addCentredArc (centre.x, centre.y, 168.0f, 168.0f, 0.0f,
-                       juce::jmin (zeroAngle, angle), juce::jmax (zeroAngle, angle), true);
-    g.setColour (ink.withAlpha (0.85f));
-    g.strokePath (arc, juce::PathStrokeType (11.0f, juce::PathStrokeType::curved,
-                                             juce::PathStrokeType::rounded));
-    g.setColour (pointerColour);
-    g.strokePath (arc, juce::PathStrokeType (6.5f, juce::PathStrokeType::curved,
-                                             juce::PathStrokeType::rounded));
-
+    // Nothing to draw: the knob sprite is painted in paintOverChildren
+    // and the tick ring in paint(). In particular there is NO value arc
+    // moving over the ticks.
 }

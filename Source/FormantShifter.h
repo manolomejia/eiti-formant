@@ -118,11 +118,31 @@ private:
 
         fft (fftBuffer, true);
 
+        // Match the frame energy to the input so big shifts don't jump in
+        // loudness (gain limited to +-6 dB, smoothed by the overlap-add).
+        float frameGain = 1.0f;
+        if (std::abs (smoothedSemitones) > 0.01f)
+        {
+            double inEnergy = 0.0, outEnergy = 0.0;
+            for (int n = 0; n < fftSize; ++n)
+            {
+                const double w = window[static_cast<size_t> (n)];
+                const double in = inFrame[static_cast<size_t> (n)] * w;
+                const double out = fftBuffer[static_cast<size_t> (n)].real() * w;
+                inEnergy += in * in;
+                outEnergy += out * out;
+            }
+            if (outEnergy > 1.0e-12 && inEnergy > 1.0e-12)
+                frameGain = std::clamp (static_cast<float> (std::sqrt (inEnergy / outEnergy)),
+                                        0.5f, 1.25f);
+        }
+
         // Synthesis window + overlap-add. Hann analysis/synthesis with
         // hop = N/4 sums to a constant 1.5, hence the 2/3 scale.
         for (int n = 0; n < fftSize; ++n)
             olaBuffer[static_cast<size_t> (n)] += fftBuffer[static_cast<size_t> (n)].real()
-                                                   * window[static_cast<size_t> (n)] * (2.0f / 3.0f);
+                                                   * window[static_cast<size_t> (n)]
+                                                   * (2.0f / 3.0f) * frameGain;
 
         outQueue.insert (outQueue.end(), olaBuffer.begin(), olaBuffer.begin() + hopSize);
         std::move (olaBuffer.begin() + hopSize, olaBuffer.end(), olaBuffer.begin());
@@ -170,6 +190,11 @@ private:
 
         const float ratio = std::pow (2.0f, smoothedSemitones / 12.0f);
 
+        // Exaggerate the envelope contrast a little at big shifts so the
+        // original formants are fully replaced, not just nudged: the output
+        // is 100% wet, with no trace of the dry voice on top.
+        const float contrast = 1.0f + 0.6f * std::abs (smoothedSemitones) / 12.0f;
+
         for (int k = 0; k < numBins; ++k)
         {
             auto& bin = fftBuffer[static_cast<size_t> (k)];
@@ -181,16 +206,23 @@ private:
             // envShifted(f) = env(f / ratio), interpolated in the log domain.
             const float srcBin = static_cast<float> (k) / ratio;
             const float shiftedLogEnv = interpolateLogEnvelope (srcBin);
-            const float envHere = std::exp (logEnvelope[static_cast<size_t> (k)]);
 
             // Fine structure (harmonics/pitch) stays; envelope moves.
-            float newMag = mag * std::exp (shiftedLogEnv) / std::max (envHere, 1.0e-7f);
+            float gain = std::exp (contrast
+                                   * (shiftedLogEnv - logEnvelope[static_cast<size_t> (k)]));
 
-            // Safety clamp: never boost/cut a bin by more than ~24 dB, which
+            // Safety clamp: never boost/cut a bin by more than ~30 dB, which
             // keeps breath/noise between harmonics from exploding.
-            newMag = std::clamp (newMag, mag * 0.06f, mag * 16.0f);
+            gain = std::clamp (gain, 0.03f, 32.0f);
 
-            bin *= newMag / mag; // scale magnitude, keep original phase
+            bin *= gain; // scale magnitude, keep original phase
+
+            // CRITICAL: apply the same gain to the mirrored bin in the upper
+            // half of the spectrum. Leaving it untouched makes the IFFT
+            // average the shifted signal with the dry one (50% dry leak —
+            // the original voice audible on top of the effect).
+            if (k > 0 && k < fftSize / 2)
+                fftBuffer[static_cast<size_t> (fftSize - k)] *= gain;
         }
     }
 
